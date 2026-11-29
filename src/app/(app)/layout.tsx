@@ -14,7 +14,7 @@ export default function LayoutApp({ children }: LayoutProps<"/">) {
         Pular para o conteúdo
       </a>
       <BarraTopo />
-      {/* Atualiza as telas quando alguém muda algo (Supabase Realtime) */}
+      {/* Atualiza as telas quando alguém muda algo (consulta periódica) */}
       <SincronizacaoTempoReal />
       <main
         id="conteudo"

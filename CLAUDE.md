@@ -14,7 +14,7 @@ Especificação completa: `docs/VISAO_PRODUTO.md`. Plano técnico e esquema: `do
 ## Stack
 
 - Next.js (App Router, TypeScript estrito) — front e back no mesmo projeto. Server actions para mutações, route handlers só quando necessário. **Nada de back separado.**
-- Supabase: Postgres, Auth (e-mail/senha), Realtime, RLS. Clientes via `@supabase/ssr`.
+- Postgres no Neon (driver `pg`, módulo `src/lib/db`). Login com Better Auth (e-mail/senha), usuários no mesmo banco. Tempo real por consulta periódica. Sem RLS.
 - Tailwind CSS + shadcn/ui, ícones `lucide-react`.
 - Zod para validar toda entrada no servidor.
 - Deploy na Vercel. Tudo nos planos gratuitos.
@@ -25,11 +25,11 @@ Especificação completa: `docs/VISAO_PRODUTO.md`. Plano técnico e esquema: `do
 - Código (variáveis, funções, tabelas, colunas, enums) em **português sem acento**, `snake_case` no banco e `camelCase` no TS. Componentes React em `PascalCase`.
 - Fuso: `America/Sao_Paulo`. Datas "de calendário" ficam em colunas `date` (sem fuso); instantes em `timestamptz`. Formatar sempre com os helpers de `src/lib/datas`.
 - Toda tabela de domínio: `id uuid`, `created_at`, `updated_at`, `created_by`, `archived_at` (nulo = ativo).
-- Toda mutação: server action → valida com Zod → chama Supabase com o cliente **do usuário** (RLS vale). O cliente `service_role` (`src/lib/supabase/admin.ts`) só é usado em ações de admin que exigem a Admin API do Auth, e sempre depois de checar `papel = 'admin'`.
+- Toda mutação: server action → confere o perfil (`obterPerfilAtual`) e o papel → valida com Zod → grava com `comUsuario(perfil.id, tx => ...)` (define `app.usuario_id`, que os triggers leem com `public.usuario_atual()`). Funções internas do Better Auth (`contextoAuth`) só em ações de admin, depois de checar `papel = 'admin'`.
 - Server actions retornam `{ ok: true, data } | { ok: false, erro: string }` — nunca lançam para a UI.
 - Histórico (tabela `atividades`) é gravado por **triggers no banco**, não pelo app.
-- Permissões garantidas no banco (RLS + triggers). Esconder botão na UI é só conveniência.
-- Schema muda **apenas** por migration nova em `supabase/migrations/` (nunca editar migration já aplicada). Depois de migrar, regenerar tipos: `pnpm db:types`.
+- Permissões: checagem nas server actions + triggers no banco. Esconder botão na UI é só conveniência.
+- Schema muda **apenas** por arquivo novo em `db/neon/` (nunca editar um já aplicado); atualize `src/lib/db/database.types.ts` à mão.
 - Mobile first: testar toda tela em largura de celular.
 - Páginas: o componente da página é síncrono e a parte que lê dados fica num componente async dentro de `<Suspense>` com skeleton (ver `admin/usuarios/page.tsx`). Proteção de rota: `exigirPerfil()` / `exigirAdmin()` de `src/server/sessao.ts`.
 - Formulários: `useActionState` + `useErrosCampos` (erros por campo somem ao editar); inputs controlados quando o valor precisa sobreviver a um erro.
@@ -37,9 +37,9 @@ Especificação completa: `docs/VISAO_PRODUTO.md`. Plano técnico e esquema: `do
 
 ## Segurança
 
-- `SUPABASE_SECRET_KEY` só no servidor; nunca em variável `NEXT_PUBLIC_*`, nunca importada por componente client (`import "server-only"`).
+- `DATABASE_URL` e `BETTER_AUTH_SECRET` só no servidor; nunca em variável `NEXT_PUBLIC_*`, nunca importadas por componente client (`import "server-only"`).
 - Nada de senha ou e-mail real versionado. `seed/pessoas.local.json` e `.env*.local` estão no `.gitignore`.
 
 ## Comandos
 
-Ver tabela no `README.md`. Antes de commitar: `pnpm lint && pnpm typecheck && pnpm build`; se mexeu no banco, `pnpm db:reset && pnpm test:permissoes`.
+Ver tabela no `README.md`. Antes de commitar: `pnpm lint && pnpm typecheck && pnpm build`; se mexeu no banco, `pnpm test:permissoes`.

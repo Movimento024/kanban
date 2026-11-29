@@ -3,109 +3,65 @@
 Dashboard colaborativo do planejamento 2026–2028 do Movimento 024 (SP e Nordeste).
 
 - Visão do produto: [`docs/VISAO_PRODUTO.md`](docs/VISAO_PRODUTO.md)
-- Plano técnico e esquema do banco: [`docs/FASE_0_PLANO.md`](docs/FASE_0_PLANO.md)
+- Plano técnico original: [`docs/FASE_0_PLANO.md`](docs/FASE_0_PLANO.md) (escrito para o Supabase; o banco atual está em `db/neon/`)
 
-Stack: Next.js 16 (App Router) · Supabase (Postgres, Auth, Realtime, RLS) · Tailwind + shadcn/ui · Vercel.
+Stack: Next.js 16 (App Router) · Postgres no **Neon** · login com **Better Auth** (e-mail e senha, usuários no mesmo banco) · Tailwind + shadcn/ui · Vercel. Tudo nos planos gratuitos.
+
+> Até nov/2026 o projeto usava Supabase. A migração para o Neon está descrita em [Migração do Supabase](#migração-do-supabase).
 
 ## Rodando localmente
 
-Pré-requisitos: Node 20+, pnpm e Docker Desktop (aberto).
+Pré-requisitos: Node 20+, pnpm e um Postgres (Docker ou instalado).
 
 ```bash
 pnpm install
 
-# 1. Sobe o Supabase local (aplica migrations e o seed de frentes/itens/decisões)
-pnpm exec supabase start
-pnpm db:reset            # opcional: recria o banco do zero
+# 1. Postgres local (exemplo com Docker)
+docker run -d --name painel-db -p 5432:5432 -e POSTGRES_USER=painel -e POSTGRES_PASSWORD=painel -e POSTGRES_DB=painel postgres:16
 
-# 2. Variáveis de ambiente
-cp .env.example .env.local
-pnpm exec supabase status   # copie PUBLISHABLE_KEY e SECRET_KEY para .env.local
+# 2. Estrutura do banco + dados iniciais (frentes, itens, decisões)
+for f in db/neon/*.sql; do psql postgres://painel:painel@localhost:5432/painel -f "$f"; done
+psql postgres://painel:painel@localhost:5432/painel -f supabase/seed.sql
+psql postgres://painel:painel@localhost:5432/painel -c "insert into configuracoes values ('limite_sobrecarga','5')"
 
-# 3. Contas de usuário (Auth + perfis)
-cp seed/pessoas.example.json seed/pessoas.local.json
-pnpm seed:usuarios
+# 3. Variáveis
+cp .env.example .env.local   # ajuste a DATABASE_URL
 
-# 4. App
-pnpm dev                  # http://localhost:3000
+# 4. Contas de teste (senha: TROCAR-esta-senha-1) e app
+pnpm seed:usuarios seed/pessoas.example.json
+pnpm dev
 ```
 
-Supabase Studio local: http://127.0.0.1:54323
+## Variáveis de ambiente
 
-### Contas de teste (somente local)
+| Variável             | Local                                  | Produção (Vercel)                                                 |
+| -------------------- | -------------------------------------- | ----------------------------------------------------------------- |
+| `DATABASE_URL`       | `postgres://...@localhost:5432/painel` | Neon → projeto **movimento-024** → Connect (string com `-pooler`) |
+| `BETTER_AUTH_SECRET` | qualquer texto longo                   | texto aleatório de 32+ caracteres (`openssl rand -hex 32`)        |
+| `BETTER_AUTH_URL`    | `http://localhost:3000`                | endereço público do painel (ex.: `https://kanban-xxx.vercel.app`) |
 
-Dica: guarde as variáveis da nuvem em `.env.nuvem.local` (ignorado pelo git) e mantenha `.env.local`
-apontando para o Supabase local durante o desenvolvimento.
-
-O arquivo de exemplo usa e-mails `nome.sobrenome@exemplo.com` e a senha `TROCAR-esta-senha-1`.
-Vitor Santos (`vitor.santos@exemplo.com`) é admin; os demais são líderes.
-No primeiro acesso cada usuário é obrigado a trocar a senha.
-
-## Ambientes e credenciais
-
-|                                        | Desenvolvimento (local)                       | Produção (nuvem)                                                               |
-| -------------------------------------- | --------------------------------------------- | ------------------------------------------------------------------------------ |
-| Onde fica                              | `.env.local`                                  | `.env.nuvem.local` (na sua máquina) e variáveis da Vercel                      |
-| `NEXT_PUBLIC_SUPABASE_URL`             | `http://127.0.0.1:54321`                      | `https://ifnjvuxyaixrubuvtvmx.supabase.co`                                     |
-| `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` | `pnpm exec supabase status` → PUBLISHABLE_KEY | Supabase → Project Settings → API Keys → Publishable                           |
-| `SUPABASE_SECRET_KEY`                  | `pnpm exec supabase status` → SECRET_KEY      | Supabase → Project Settings → API Keys → Secret (**nunca** no git nem no chat) |
-| Contas                                 | `seed/pessoas.example.json` (senha de teste)  | criadas pelo admin em Admin › Usuários                                         |
-
-As chaves "publishable" são públicas por natureza (o acesso é limitado pelo RLS). A "secret" ignora o RLS: só na sua máquina e nas variáveis da Vercel.
-
-Criar o admin em produção (uma vez): preencha a secret em `.env.nuvem.local` e rode
-
-```bash
-pnpm seed:usuarios seed/admin.local.json --env .env.nuvem.local
-```
+Nenhuma delas é pública (`NEXT_PUBLIC_`). Nunca versione `.env*.local`.
 
 ## Comandos
 
-| Comando                                        | O que faz                                                          |
-| ---------------------------------------------- | ------------------------------------------------------------------ |
-| `pnpm dev`                                     | servidor de desenvolvimento                                        |
-| `pnpm build`                                   | build de produção                                                  |
-| `pnpm lint` / `pnpm typecheck` / `pnpm format` | qualidade de código                                                |
-| `pnpm db:reset`                                | recria o banco local (migrations + `supabase/seed.sql`)            |
-| `pnpm db:types`                                | regenera `src/lib/supabase/database.types.ts`                      |
-| `pnpm seed:usuarios [arquivo]`                 | cria as contas a partir de `seed/pessoas.local.json` (idempotente) |
-| `pnpm test:permissoes`                         | verifica a matriz de permissões direto no banco (local)            |
-| `pnpm test:recorrencia`                        | confere o cálculo da próxima ocorrência (layout Cadência)          |
-| `pnpm test:calendario`                         | confere a conversão entre itens e eventos do calendário            |
+| Comando                                        | O que faz                                                      |
+| ---------------------------------------------- | -------------------------------------------------------------- |
+| `pnpm dev`                                     | servidor de desenvolvimento                                    |
+| `pnpm build`                                   | build de produção                                              |
+| `pnpm lint` / `pnpm typecheck` / `pnpm format` | qualidade de código                                            |
+| `pnpm seed:usuarios [arquivo] [--env arquivo]` | cria contas (login + perfil) a partir de um JSON (idempotente) |
+| `pnpm test:permissoes`                         | verifica as regras do banco (triggers) — roda e desfaz         |
+| `pnpm test:recorrencia`                        | confere o cálculo da próxima ocorrência (layout Cadência)      |
+| `pnpm test:calendario`                         | confere a conversão entre itens e eventos do calendário        |
 
-## Publicando em produção (Supabase + Vercel)
+## Como funciona
 
-Tudo cabe nos planos gratuitos. Ordem recomendada:
+- **Banco:** `db/neon/*.sql` em ordem. Schema muda só com um arquivo novo nessa pasta (aplique no Neon pelo console ou `psql`).
+- **Acesso aos dados:** `src/lib/db`. Leituras com `consultar`/`umaLinha` (devolvem JSON gerado pelo Postgres); escritas sempre em `comUsuario(perfilId, tx => ...)`, que define `app.usuario_id` na transação — os triggers usam `public.usuario_atual()` para registrar o histórico e aplicar as travas de admin.
+- **Permissões:** não há RLS. Toda server action confere o perfil (`obterPerfilAtual`) e o papel; os triggers do banco garantem o resto (arquivar só admin, admin não se rebaixa etc.).
+- **Login:** `src/lib/auth.ts` (Better Auth). Tabelas `auth_user`, `auth_session`, `auth_account`, `auth_verification`. O perfil liga ao login por `perfis.auth_user_id`. Não há cadastro público: contas são criadas em Admin › Usuários. Em "Redefinir senha", se o perfil ainda não tem login, ele é criado.
+- **Tempo real:** consulta leve a cada 10 s (`buscarNovidades`), só com a aba visível e em uso (para depois de 15 min parado), para não gastar o limite gratuito do Neon. Presença no item pela tabela `presencas`.
 
-1. **Supabase (nuvem)** — no painel do projeto:
-   - **Authentication → Sign In / Providers**: desative **"Allow new users to sign up"** e mantenha o
-     provedor **Email** ativo (contas só são criadas por um admin).
-   - **Authentication → Hooks**: ative **Customize Access Token (JWT) Claims** apontando para a função
-     `public.custom_access_token_hook` (Postgres). Sem isso, a troca obrigatória de senha e o bloqueio
-     do Admin não funcionam.
-   - **Realtime → Settings**: desligue **"Allow public access"** (a presença no item usa canal
-     privado; só usuários logados e ativos entram).
-   - Migrations: `pnpm exec supabase link --project-ref <ref>` e `pnpm exec supabase db push`
-     (ou aplique os arquivos de `supabase/migrations/` em ordem).
-   - Dados iniciais (frentes, itens, decisões): rode `supabase/seed.sql` no SQL Editor, uma única vez.
-2. **Primeiro admin** — crie `seed/admin.local.json` (fora do git) só com a sua linha, papel `admin` e
-   uma senha inicial forte; preencha `.env.nuvem.local` com a URL, a publishable key e a **secret key**
-   do projeto e rode:
-   ```
-   pnpm seed:usuarios seed/admin.local.json --env .env.nuvem.local
-   ```
-   No primeiro acesso o app pede a troca da senha. As demais contas são criadas em **Admin › Usuários**.
-3. **Vercel** — importe o repositório (framework Next.js detectado sozinho) e cadastre as variáveis
-   de ambiente de **Production**:
-   | Variável                               | Valor                                            |
-   | -------------------------------------- | ------------------------------------------------ |
-   | `NEXT_PUBLIC_SUPABASE_URL`             | URL do projeto (`https://<ref>.supabase.co`)     |
-   | `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` | chave publishable                                |
-   | `SUPABASE_SECRET_KEY`                  | chave secret (nunca em variável `NEXT_PUBLIC_*`) |
-4. **Depois do primeiro deploy** — em Supabase → **Authentication → URL Configuration**, coloque o
-   endereço da Vercel em **Site URL**.
-5. **Conferir** — entre pelo celular, troque a senha, abra uma frente e um item; com duas sessões
-   abertas, uma atribuição feita numa aparece na outra sem recarregar.
+## Migração do Supabase
 
-Os arquivos `seed/*.local.json` e `.env*.local` estão no `.gitignore` — nunca versione e-mails e
-senhas reais. O script recusa usar o arquivo de exemplo contra um Supabase que não seja local.
+Feita em 29/11/2026. Dados (perfis, frentes, itens, decisões, notas, atribuições, histórico) copiados para o Neon com os mesmos ids. `auth.uid()` virou `public.usuario_atual()`; RLS saiu (checagens nas actions); Realtime virou consulta periódica. Senhas não migram: cada pessoa recebeu uma senha provisória e troca no primeiro acesso. A pasta `supabase/` ficou só como histórico.

@@ -1,10 +1,13 @@
 "use server";
 
+import { headers } from "next/headers";
 import { redirect } from "next/navigation";
-import { criarClienteServidor } from "@/lib/supabase/server";
+import { auth, contextoAuth } from "@/lib/auth";
+import { comUsuario, executar, umaLinha } from "@/lib/db";
 import { errosDeCampo, traduzirErro } from "@/lib/erros";
 import { dadosDoForm, loginSchema, novaSenhaSchema } from "@/lib/validacao/usuarios";
 import { falha, type Resultado } from "@/server/resultado";
+import { obterSessao } from "@/server/sessao";
 
 /** Só aceita caminhos internos (evita redirecionar para outro site). */
 function destinoSeguro(valor: FormDataEntryValue | null) {
@@ -16,30 +19,32 @@ export async function entrar(_: Resultado | null, form: FormData): Promise<Resul
   const parsed = loginSchema.safeParse(dadosDoForm(form));
   if (!parsed.success) return falha("Confira os campos.", errosDeCampo(parsed.error));
 
-  const supabase = await criarClienteServidor();
-  const { data, error } = await supabase.auth.signInWithPassword({
-    email: parsed.data.email,
-    password: parsed.data.senha,
-  });
-  if (error) return falha(traduzirErro(error));
-
-  const { data: perfil } = await supabase
-    .from("perfis")
-    .select("ativo, precisa_trocar_senha")
-    .eq("id", data.user.id)
-    .maybeSingle();
-
-  if (!perfil?.ativo) {
-    await supabase.auth.signOut();
+  // Conta desativada não chega nem a abrir sessão.
+  const perfil = await umaLinha<{ ativo: boolean; precisa_trocar_senha: boolean }>(
+    "select ativo, precisa_trocar_senha from perfis where lower(email) = $1",
+    [parsed.data.email],
+  );
+  if (perfil && !perfil.ativo)
     return falha("Esta conta está desativada. Fale com um administrador.");
+
+  try {
+    await auth.api.signInEmail({
+      body: { email: parsed.data.email, password: parsed.data.senha },
+      headers: await headers(),
+    });
+  } catch (erro) {
+    return falha(traduzirErro(erro as { message?: string }));
+  }
+  if (!perfil) {
+    await auth.api.signOut({ headers: await headers() }).catch(() => {});
+    return falha("Sua conta ainda não está liberada. Fale com um administrador.");
   }
 
   redirect(perfil.precisa_trocar_senha ? "/trocar-senha" : destinoSeguro(form.get("proximo")));
 }
 
 export async function sair() {
-  const supabase = await criarClienteServidor();
-  await supabase.auth.signOut();
+  await auth.api.signOut({ headers: await headers() }).catch(() => {});
   redirect("/login");
 }
 
@@ -48,21 +53,23 @@ export async function definirNovaSenha(_: Resultado | null, form: FormData): Pro
   const parsed = novaSenhaSchema.safeParse(dadosDoForm(form));
   if (!parsed.success) return falha("Confira os campos.", errosDeCampo(parsed.error));
 
-  const supabase = await criarClienteServidor();
-  const { data: claims } = await supabase.auth.getClaims();
-  const id = claims?.claims.sub;
-  if (!id) redirect("/login");
+  const sessao = await obterSessao();
+  if (!sessao) redirect("/login");
+  const perfil = await umaLinha<{ id: string; ativo: boolean }>(
+    "select id, ativo from perfis where auth_user_id = $1",
+    [sessao.user.id],
+  );
+  if (!perfil?.ativo) redirect("/sair?motivo=inativo");
 
-  const { error } = await supabase.auth.updateUser({ password: parsed.data.senha });
-  if (error) return falha(traduzirErro(error), { senha: traduzirErro(error) });
-
-  const { error: erroPerfil } = await supabase
-    .from("perfis")
-    .update({ precisa_trocar_senha: false })
-    .eq("id", id);
-  if (erroPerfil) return falha(traduzirErro(erroPerfil));
-
-  // Emite um token novo, já sem a claim precisa_trocar_senha.
-  await supabase.auth.refreshSession();
+  try {
+    const ctx = await contextoAuth();
+    const hash = await ctx.password.hash(parsed.data.senha);
+    await ctx.internalAdapter.updatePassword(sessao.user.id, hash);
+    await comUsuario(perfil.id, (tx) =>
+      executar("update perfis set precisa_trocar_senha = false where id = $1", [perfil.id], tx),
+    );
+  } catch (erro) {
+    return falha(traduzirErro(erro as { message?: string; code?: string }));
+  }
   redirect("/");
 }

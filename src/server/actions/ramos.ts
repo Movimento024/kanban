@@ -3,12 +3,14 @@
 /**
  * Ações do painel do item: pessoas, tarefas, decisões, opções e notas.
  * Chamadas direto dos componentes (não por formulário). Toda entrada é
- * validada com Zod e toda escrita usa o cliente do usuário (RLS + triggers).
+ * validada com Zod e toda escrita roda em nome do usuário (triggers do banco).
  * Arquivar/excluir: o banco já barra não-admins; aqui só antecipamos a mensagem.
  */
 import { revalidatePath } from "next/cache";
 import { z } from "zod";
-import { criarClienteServidor } from "@/lib/supabase/server";
+import { comUsuario, executar, umaLinha, type Transacao } from "@/lib/db";
+import { atualizar, inserir } from "@/lib/db/sql";
+import { gravarAtribuicoes } from "@/server/atribuicoes";
 import { traduzirErro } from "@/lib/erros";
 import { falha, sucesso, type Resultado } from "@/server/resultado";
 import { obterDetalheItem, type DetalheItem } from "@/server/consultas/detalhe-item";
@@ -35,20 +37,17 @@ function revalidar() {
   revalidatePath("/", "layout");
 }
 
-async function executar(
-  fn: (
-    sb: Awaited<ReturnType<typeof criarClienteServidor>>,
-    perfil: Perfil,
-  ) => PromiseLike<{
-    error: { message?: string; code?: string } | null;
-  }>,
+async function emNomeDoUsuario(
+  fn: (tx: Transacao, perfil: Perfil) => Promise<unknown>,
   mensagem?: string,
 ): Promise<Resultado> {
   const ctx = await contexto();
   if ("erro" in ctx) return ctx.erro;
-  const supabase = await criarClienteServidor();
-  const { error } = await fn(supabase, ctx.perfil);
-  if (error) return falha(traduzirErro(error));
+  try {
+    await comUsuario(ctx.perfil.id, (tx) => fn(tx, ctx.perfil));
+  } catch (erro) {
+    return falha(traduzirErro(erro as { message?: string; code?: string }));
+  }
   revalidar();
   return sucesso(undefined, mensagem);
 }
@@ -88,20 +87,7 @@ export async function atribuirPessoa(
     .safeParse({ itemId, pessoaId, papel });
   if (!v.success) return falha("Dados inválidos.");
 
-  return executar(async (sb) => {
-    if (papel === "responsavel") {
-      const r = await sb
-        .from("atribuicoes")
-        .update({ papel: "apoio" })
-        .eq("item_id", itemId)
-        .eq("papel", "responsavel")
-        .neq("pessoa_id", pessoaId);
-      if (r.error) return r;
-    }
-    return sb
-      .from("atribuicoes")
-      .upsert({ item_id: itemId, pessoa_id: pessoaId, papel }, { onConflict: "item_id,pessoa_id" });
-  });
+  return emNomeDoUsuario((tx) => gravarAtribuicoes(tx, itemId, [pessoaId], papel));
 }
 
 /** "Me atribuir": vira responsável se o item não tiver um; senão, apoio. */
@@ -109,13 +95,11 @@ export async function meAtribuir(itemId: string): Promise<Resultado> {
   const ctx = await contexto();
   if ("erro" in ctx) return ctx.erro;
   if (!id.safeParse(itemId).success) return falha("Item inválido.");
-  const supabase = await criarClienteServidor();
-  const { count } = await supabase
-    .from("atribuicoes")
-    .select("id", { count: "exact", head: true })
-    .eq("item_id", itemId)
-    .eq("papel", "responsavel");
-  const papel = count ? "apoio" : "responsavel";
+  const temResponsavel = await umaLinha(
+    "select 1 from atribuicoes where item_id = $1 and papel = 'responsavel'",
+    [itemId],
+  );
+  const papel = temResponsavel ? "apoio" : "responsavel";
   const r = await atribuirPessoa(itemId, ctx.perfil.id, papel);
   return r.ok
     ? sucesso(
@@ -128,8 +112,12 @@ export async function meAtribuir(itemId: string): Promise<Resultado> {
 export async function desatribuirPessoa(itemId: string, pessoaId: string): Promise<Resultado> {
   const e = invalido(z.object({ a: id, b: id }).safeParse({ a: itemId, b: pessoaId }));
   if (e) return e;
-  return executar((sb) =>
-    sb.from("atribuicoes").delete().eq("item_id", itemId).eq("pessoa_id", pessoaId),
+  return emNomeDoUsuario((tx) =>
+    executar(
+      "delete from atribuicoes where item_id = $1 and pessoa_id = $2",
+      [itemId, pessoaId],
+      tx,
+    ),
   );
 }
 
@@ -138,20 +126,18 @@ export async function desatribuirPessoa(itemId: string, pessoaId: string): Promi
 // ------------------------------------------------------------------
 
 async function proximaOrdem(
-  sb: Awaited<ReturnType<typeof criarClienteServidor>>,
+  tx: Transacao,
   tabela: Tabela,
   coluna: "item_id" | "decisao_id" | "parent_id",
   valor: string,
 ) {
-  // As tabelas têm colunas diferentes; o cast só simplifica a tipagem da consulta genérica.
-  const { data } = await sb
-    .from(tabela as "tarefas")
-    .select("ordem")
-    .eq(coluna as "item_id", valor)
-    .order("ordem", { ascending: false })
-    .limit(1)
-    .maybeSingle();
-  return ((data as { ordem: number } | null)?.ordem ?? 0) + 1;
+  // Tabela e coluna vêm de listas fixas acima, nunca do usuário.
+  const ultima = await umaLinha<{ ordem: number }>(
+    `select ordem from ${tabela} where ${coluna} = $1 order by ordem desc limit 1`,
+    [valor],
+    tx,
+  );
+  return (ultima?.ordem ?? 0) + 1;
 }
 
 export async function criarTarefa(
@@ -165,13 +151,16 @@ export async function criarTarefa(
       .safeParse({ itemId, titulo, parentId }),
   );
   if (e) return e;
-  return executar(async (sb) => {
+  return emNomeDoUsuario(async (tx) => {
     const ordem = parentId
-      ? await proximaOrdem(sb, "tarefas", "parent_id", parentId)
-      : await proximaOrdem(sb, "tarefas", "item_id", itemId);
-    return sb
-      .from("tarefas")
-      .insert({ item_id: itemId, titulo: titulo.trim(), parent_id: parentId ?? null, ordem });
+      ? await proximaOrdem(tx, "tarefas", "parent_id", parentId)
+      : await proximaOrdem(tx, "tarefas", "item_id", itemId);
+    return inserir(tx, "tarefas", {
+      item_id: itemId,
+      titulo: titulo.trim(),
+      parent_id: parentId ?? null,
+      ordem,
+    });
   });
 }
 
@@ -191,7 +180,7 @@ export async function editarTarefa(
   const v = edicaoTarefa.safeParse(dados);
   const e = invalido(id.safeParse(tarefaId)) ?? invalido(v);
   if (e) return e;
-  return executar((sb) => sb.from("tarefas").update(v.data!).eq("id", tarefaId));
+  return emNomeDoUsuario((tx) => atualizar(tx, "tarefas", v.data!, "id = $1", [tarefaId]));
 }
 
 // ------------------------------------------------------------------
@@ -203,11 +192,11 @@ export async function criarDecisao(itemId: string, pergunta: string): Promise<Re
     z.object({ itemId: id, pergunta: texto(300, "a pergunta") }).safeParse({ itemId, pergunta }),
   );
   if (e) return e;
-  return executar(async (sb) =>
-    sb.from("decisoes").insert({
+  return emNomeDoUsuario(async (tx) =>
+    inserir(tx, "decisoes", {
       item_id: itemId,
       pergunta: pergunta.trim(),
-      ordem: await proximaOrdem(sb, "decisoes", "item_id", itemId),
+      ordem: await proximaOrdem(tx, "decisoes", "item_id", itemId),
     }),
   );
 }
@@ -227,23 +216,24 @@ export async function editarDecisao(
   const v = edicaoDecisao.safeParse(dados);
   const e = invalido(id.safeParse(decisaoId)) ?? invalido(v);
   if (e) return e;
-  return executar((sb) => sb.from("decisoes").update(v.data!).eq("id", decisaoId));
+  return emNomeDoUsuario((tx) => atualizar(tx, "decisoes", v.data!, "id = $1", [decisaoId]));
 }
 
 /** Escolhe uma opção (a decisão fica "decidida") ou reabre (opcaoId = null). */
 export async function decidir(decisaoId: string, opcaoId: string | null): Promise<Resultado> {
   const e = invalido(z.object({ d: id, o: id.nullable() }).safeParse({ d: decisaoId, o: opcaoId }));
   if (e) return e;
-  return executar(
-    (sb) =>
-      sb
-        .from("decisoes")
-        .update(
-          opcaoId
-            ? { status: "decidida", opcao_escolhida_id: opcaoId }
-            : { status: "aberta", opcao_escolhida_id: null },
-        )
-        .eq("id", decisaoId),
+  return emNomeDoUsuario(
+    (tx) =>
+      atualizar(
+        tx,
+        "decisoes",
+        opcaoId
+          ? { status: "decidida", opcao_escolhida_id: opcaoId }
+          : { status: "aberta", opcao_escolhida_id: null },
+        "id = $1",
+        [decisaoId],
+      ),
     opcaoId ? "Decisão registrada." : "Decisão reaberta.",
   );
 }
@@ -253,11 +243,11 @@ export async function criarOpcao(decisaoId: string, textoOpcao: string): Promise
     z.object({ d: id, t: texto(200, "a opção") }).safeParse({ d: decisaoId, t: textoOpcao }),
   );
   if (e) return e;
-  return executar(async (sb) =>
-    sb.from("decisao_opcoes").insert({
+  return emNomeDoUsuario(async (tx) =>
+    inserir(tx, "decisao_opcoes", {
       decisao_id: decisaoId,
       texto: textoOpcao.trim(),
-      ordem: await proximaOrdem(sb, "decisao_opcoes", "decisao_id", decisaoId),
+      ordem: await proximaOrdem(tx, "decisao_opcoes", "decisao_id", decisaoId),
     }),
   );
 }
@@ -267,8 +257,8 @@ export async function editarOpcao(opcaoId: string, textoOpcao: string): Promise<
     z.object({ o: id, t: texto(200, "a opção") }).safeParse({ o: opcaoId, t: textoOpcao }),
   );
   if (e) return e;
-  return executar((sb) =>
-    sb.from("decisao_opcoes").update({ texto: textoOpcao.trim() }).eq("id", opcaoId),
+  return emNomeDoUsuario((tx) =>
+    atualizar(tx, "decisao_opcoes", { texto: textoOpcao.trim() }, "id = $1", [opcaoId]),
   );
 }
 
@@ -281,7 +271,9 @@ export async function criarNota(itemId: string, textoNota: string): Promise<Resu
     z.object({ i: id, t: texto(4000, "a nota") }).safeParse({ i: itemId, t: textoNota }),
   );
   if (e) return e;
-  return executar((sb) => sb.from("notas").insert({ item_id: itemId, texto: textoNota.trim() }));
+  return emNomeDoUsuario((tx) =>
+    inserir(tx, "notas", { item_id: itemId, texto: textoNota.trim() }),
+  );
 }
 
 export async function editarNota(notaId: string, textoNota: string): Promise<Resultado> {
@@ -289,7 +281,9 @@ export async function editarNota(notaId: string, textoNota: string): Promise<Res
     z.object({ n: id, t: texto(4000, "a nota") }).safeParse({ n: notaId, t: textoNota }),
   );
   if (e) return e;
-  return executar((sb) => sb.from("notas").update({ texto: textoNota.trim() }).eq("id", notaId));
+  return emNomeDoUsuario((tx) =>
+    atualizar(tx, "notas", { texto: textoNota.trim() }, "id = $1", [notaId]),
+  );
 }
 
 // ------------------------------------------------------------------
@@ -301,8 +295,8 @@ export async function definirLocalItem(itemId: string, local: string): Promise<R
     z.object({ i: id, l: texto(120, "o local") }).safeParse({ i: itemId, l: local }),
   );
   if (e) return e;
-  return executar(
-    (sb) => sb.from("itens").update({ local: local.trim() }).eq("id", itemId),
+  return emNomeDoUsuario(
+    (tx) => atualizar(tx, "itens", { local: local.trim() }, "id = $1", [itemId]),
     `Local atualizado para “${local.trim()}”.`,
   );
 }
@@ -329,12 +323,15 @@ export async function arquivarRamo(
   const ctx = await contexto();
   if ("erro" in ctx) return ctx.erro;
   if (ctx.perfil.papel !== "admin") return falha("Apenas administradores podem arquivar.");
-  return executar(
-    (sb) =>
-      sb
-        .from(tabela)
-        .update({ archived_at: arquivar ? new Date().toISOString() : null })
-        .eq("id", ramoId),
+  return emNomeDoUsuario(
+    (tx) =>
+      atualizar(
+        tx,
+        tabela,
+        { archived_at: arquivar ? new Date().toISOString() : null },
+        "id = $1",
+        [ramoId],
+      ),
     `${NOMES[tabela]} ${arquivar ? "arquivada" : "restaurada"}.`,
   );
 }
@@ -345,8 +342,8 @@ export async function excluirRamo(tabela: Tabela, ramoId: string): Promise<Resul
   const ctx = await contexto();
   if ("erro" in ctx) return ctx.erro;
   if (ctx.perfil.papel !== "admin") return falha("Apenas administradores podem excluir.");
-  return executar(
-    (sb) => sb.from(tabela).delete().eq("id", ramoId),
+  return emNomeDoUsuario(
+    (tx) => executar(`delete from ${tabela} where id = $1`, [ramoId], tx),
     `${NOMES[tabela]} excluída definitivamente.`,
   );
 }

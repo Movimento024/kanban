@@ -1,6 +1,7 @@
 "use server";
 
-import { criarClienteServidor } from "@/lib/supabase/server";
+import { headers } from "next/headers";
+import { auth } from "@/lib/auth";
 import { errosDeCampo, traduzirErro } from "@/lib/erros";
 import { dadosDoForm, trocarSenhaSchema } from "@/lib/validacao/usuarios";
 import { falha, sucesso, type Resultado } from "@/server/resultado";
@@ -13,19 +14,20 @@ export async function trocarMinhaSenha(_: Resultado | null, form: FormData): Pro
   const perfil = await obterPerfilAtual();
   if (!perfil) return falha("Sua sessão expirou. Entre de novo.");
 
-  const supabase = await criarClienteServidor();
-
-  // Confirma a senha atual antes de trocar.
-  const { error: erroAtual } = await supabase.auth.signInWithPassword({
-    email: perfil.email,
-    password: parsed.data.senha_atual,
-  });
-  if (erroAtual) {
-    return falha("Senha atual incorreta.", { senha_atual: "Senha atual incorreta." });
+  try {
+    // O Better Auth confere a senha atual antes de trocar.
+    await auth.api.changePassword({
+      body: {
+        currentPassword: parsed.data.senha_atual,
+        newPassword: parsed.data.senha,
+        revokeOtherSessions: true,
+      },
+      headers: await headers(),
+    });
+  } catch (erro) {
+    const msg = traduzirErro(erro as { message?: string });
+    if (msg === "Senha atual incorreta.") return falha(msg, { senha_atual: msg });
+    return falha(msg, { senha: msg });
   }
-
-  const { error } = await supabase.auth.updateUser({ password: parsed.data.senha });
-  if (error) return falha(traduzirErro(error), { senha: traduzirErro(error) });
-
   return sucesso(undefined, "Senha alterada.");
 }

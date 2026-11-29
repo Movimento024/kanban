@@ -2,17 +2,16 @@ import { Suspense } from "react";
 import type { Metadata } from "next";
 import { Skeleton } from "@/components/ui/skeleton";
 import { ListaUsuarios } from "@/components/admin/lista-usuarios";
-import { criarClienteServidor } from "@/lib/supabase/server";
-import { exigirAdmin } from "@/server/sessao";
+import { consultar } from "@/lib/db";
+import { exigirAdmin, type Perfil } from "@/server/sessao";
 
 export const metadata: Metadata = { title: "Usuários · Admin · Movimento 024" };
 
 async function Usuarios() {
   const eu = await exigirAdmin();
-  const supabase = await criarClienteServidor();
-  const { data: perfis, error } = await supabase.from("perfis").select("*").order("nome");
+  const perfis = await consultar<Perfil>("select * from perfis order by nome").catch(() => null);
 
-  if (error) {
+  if (!perfis) {
     return (
       <p className="text-destructive text-sm">
         Não foi possível carregar os usuários. Recarregue a página.

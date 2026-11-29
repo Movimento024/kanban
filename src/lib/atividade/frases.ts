@@ -11,7 +11,7 @@ import {
   type StatusItem,
 } from "@/lib/constantes";
 import { formatarDataItem, type DataItem } from "@/lib/datas";
-import type { Json } from "@/lib/supabase/database.types";
+import type { Json } from "@/lib/db/database.types";
 
 export type AtividadeBase = {
   acao: string;
