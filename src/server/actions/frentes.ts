@@ -1,7 +1,8 @@
 "use server";
 
 import { revalidatePath } from "next/cache";
-import { criarClienteServidor } from "@/lib/supabase/server";
+import { comUsuario, umaLinha } from "@/lib/db";
+import { atualizar, inserir } from "@/lib/db/sql";
 import { errosDeCampo, traduzirErro } from "@/lib/erros";
 import { dadosDoForm } from "@/lib/validacao/usuarios";
 import {
@@ -16,6 +17,8 @@ import { obterPerfilAtual } from "@/server/sessao";
 const SESSAO_EXPIRADA = "Sua sessão expirou. Entre de novo.";
 const SO_ADMIN = "Apenas administradores podem fazer isso.";
 
+type ErroPg = { message?: string; code?: string };
+
 /** As abas ficam no layout: qualquer mudança em frentes revalida tudo. */
 function revalidarAbas() {
   revalidatePath("/", "layout");
@@ -25,56 +28,60 @@ export async function criarFrente(
   _: Resultado<{ id: string }> | null,
   form: FormData,
 ): Promise<Resultado<{ id: string }>> {
-  if (!(await obterPerfilAtual())) return falha(SESSAO_EXPIRADA);
+  const perfil = await obterPerfilAtual();
+  if (!perfil) return falha(SESSAO_EXPIRADA);
   const parsed = frenteSchema.safeParse(dadosDoForm(form));
   if (!parsed.success) return falha("Confira os campos.", errosDeCampo(parsed.error));
 
-  const supabase = await criarClienteServidor();
-  // Nova frente entra no fim das abas.
-  const { data: ultima } = await supabase
-    .from("frentes")
-    .select("ordem")
-    .order("ordem", { ascending: false })
-    .limit(1)
-    .maybeSingle();
-
-  const { data, error } = await supabase
-    .from("frentes")
-    .insert({ ...parsed.data, ordem: (ultima?.ordem ?? 0) + 1 })
-    .select("id")
-    .single();
-  if (error) return falha(traduzirErro(error));
-
-  revalidarAbas();
-  return sucesso({ id: data.id }, `Frente “${parsed.data.nome}” criada.`);
+  try {
+    const { id } = await comUsuario(perfil.id, async (tx) => {
+      // Nova frente entra no fim das abas.
+      const ultima = await umaLinha<{ ordem: number }>(
+        "select ordem from frentes order by ordem desc limit 1",
+        [],
+        tx,
+      );
+      return inserir(tx, "frentes", { ...parsed.data, ordem: (ultima?.ordem ?? 0) + 1 });
+    });
+    revalidarAbas();
+    return sucesso({ id }, `Frente “${parsed.data.nome}” criada.`);
+  } catch (erro) {
+    return falha(traduzirErro(erro as ErroPg));
+  }
 }
 
 export async function editarFrente(
   _: Resultado<{ id: string }> | null,
   form: FormData,
 ): Promise<Resultado<{ id: string }>> {
-  if (!(await obterPerfilAtual())) return falha(SESSAO_EXPIRADA);
+  const perfil = await obterPerfilAtual();
+  if (!perfil) return falha(SESSAO_EXPIRADA);
   const parsed = editarFrenteSchema.safeParse(dadosDoForm(form));
   if (!parsed.success) return falha("Confira os campos.", errosDeCampo(parsed.error));
   const { id, ...dados } = parsed.data;
 
-  const supabase = await criarClienteServidor();
-  const { error } = await supabase.from("frentes").update(dados).eq("id", id);
-  if (error) return falha(traduzirErro(error));
-
+  try {
+    await comUsuario(perfil.id, (tx) => atualizar(tx, "frentes", dados, "id = $1", [id]));
+  } catch (erro) {
+    return falha(traduzirErro(erro as ErroPg));
+  }
   revalidarAbas();
   return sucesso({ id }, "Frente atualizada.");
 }
 
 export async function reordenarFrentes(ids: string[]): Promise<Resultado> {
-  if (!(await obterPerfilAtual())) return falha(SESSAO_EXPIRADA);
+  const perfil = await obterPerfilAtual();
+  if (!perfil) return falha(SESSAO_EXPIRADA);
   const parsed = idsSchema.safeParse(ids);
   if (!parsed.success) return falha("Ordem inválida.");
 
-  const supabase = await criarClienteServidor();
-  const { error } = await supabase.rpc("reordenar_frentes", { p_ids: parsed.data });
-  if (error) return falha(traduzirErro(error));
-
+  try {
+    await comUsuario(perfil.id, (tx) =>
+      tx.query("select public.reordenar_frentes($1::uuid[])", [parsed.data]),
+    );
+  } catch (erro) {
+    return falha(traduzirErro(erro as ErroPg));
+  }
   revalidarAbas();
   return sucesso(undefined);
 }
@@ -84,13 +91,19 @@ export async function arquivarFrente(id: string, arquivar: boolean): Promise<Res
   if (!perfil) return falha(SESSAO_EXPIRADA);
   if (perfil.papel !== "admin") return falha(SO_ADMIN);
 
-  const supabase = await criarClienteServidor();
-  const { error } = await supabase
-    .from("frentes")
-    .update({ archived_at: arquivar ? new Date().toISOString() : null })
-    .eq("id", id);
-  if (error) return falha(traduzirErro(error));
-
+  try {
+    await comUsuario(perfil.id, (tx) =>
+      atualizar(
+        tx,
+        "frentes",
+        { archived_at: arquivar ? new Date().toISOString() : null },
+        "id = $1",
+        [id],
+      ),
+    );
+  } catch (erro) {
+    return falha(traduzirErro(erro as ErroPg));
+  }
   revalidarAbas();
   return sucesso(
     undefined,
@@ -107,16 +120,14 @@ export async function excluirFrente(_: Resultado | null, form: FormData): Promis
   if (!parsed.success) return falha("Confira os campos.", errosDeCampo(parsed.error));
   const d = parsed.data;
 
-  const supabase = await criarClienteServidor();
-  const { data: frente } = await supabase
-    .from("frentes")
-    .select("nome, itens(count)")
-    .eq("id", d.id)
-    .maybeSingle();
+  const frente = await umaLinha<{ nome: string; totalItens: number }>(
+    `select nome, (select count(*)::int from itens i where i.frente_id = f.id) as "totalItens"
+       from frentes f where f.id = $1`,
+    [d.id],
+  );
   if (!frente) return falha("Frente não encontrada.");
-  const totalItens = frente.itens[0]?.count ?? 0;
 
-  if (totalItens > 0 && d.modo === "vazia") {
+  if (frente.totalItens > 0 && d.modo === "vazia") {
     return falha("Esta frente tem itens. Escolha mover ou excluir os itens junto.");
   }
   if (d.modo === "excluir_itens" && d.confirmacao.trim() !== frente.nome) {
@@ -125,12 +136,16 @@ export async function excluirFrente(_: Resultado | null, form: FormData): Promis
     });
   }
 
-  const { error } = await supabase.rpc("excluir_frente", {
-    p_frente_id: d.id,
-    p_destino: d.modo === "mover" ? d.destino : undefined,
-  });
-  if (error) return falha(traduzirErro(error));
-
+  try {
+    await comUsuario(perfil.id, (tx) =>
+      tx.query("select public.excluir_frente($1, $2)", [
+        d.id,
+        d.modo === "mover" ? d.destino : null,
+      ]),
+    );
+  } catch (erro) {
+    return falha(traduzirErro(erro as ErroPg));
+  }
   revalidarAbas();
   return sucesso(undefined, `Frente “${frente.nome}” excluída.`);
 }

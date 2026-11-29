@@ -2,20 +2,23 @@
 
 import { useEffect, useRef } from "react";
 import { useRouter } from "next/navigation";
-import { criarClienteNavegador } from "@/lib/supabase/client";
-import type { Database } from "@/lib/supabase/database.types";
+import { buscarNovidades, type AtividadeNova } from "@/server/actions/tempo-real";
+import { anunciarPresentes, obterItemAberto } from "@/components/tempo-real/estado";
 
 /** Evento de janela disparado a cada nova linha em `atividades` (detail = a linha). */
 export const EVENTO_ATIVIDADE = "m024:atividade";
-export type AtividadeTempoReal = Database["public"]["Tables"]["atividades"]["Row"];
+export type AtividadeTempoReal = AtividadeNova;
 
+/** De quanto em quanto tempo pergunta ao servidor se algo mudou. */
+const INTERVALO_MS = 10_000;
+/** Sem mexer na página por este tempo, para de perguntar (economiza o banco gratuito). */
+const OCIOSO_MS = 15 * 60_000;
 /** Espera as mudanças em sequência (ex.: várias atribuições) antes de atualizar a tela. */
 const ESPERA_MS = 600;
 
 /**
- * Tempo real: escuta o histórico (toda criação/edição/atribuição gera uma linha
- * em `atividades`) e a ordem de frentes/itens, e atualiza os dados da tela sem
- * recarregar. O RLS vale: só chega o que o usuário pode ler.
+ * Tempo real por consulta periódica: só enquanto a aba está visível e a pessoa está usando.
+ * Ao chegar histórico novo, avisa o painel do item e atualiza os dados da tela sem recarregar.
  */
 export function SincronizacaoTempoReal() {
   const router = useRouter();
@@ -25,36 +28,73 @@ export function SincronizacaoTempoReal() {
   }, [router]);
 
   useEffect(() => {
-    const supabase = criarClienteNavegador();
+    let ultimoId: number | null = null;
+    let versao: string | null = null;
+    let ultimoUso = Date.now();
+    let timer: ReturnType<typeof setTimeout> | undefined;
     let espera: ReturnType<typeof setTimeout> | undefined;
-    const atualizar = () => {
+    let ativo = true;
+    let emAndamento = false;
+
+    const atualizarTela = () => {
       clearTimeout(espera);
       espera = setTimeout(() => routerRef.current.refresh(), ESPERA_MS);
     };
 
-    let canal: ReturnType<typeof supabase.channel> | undefined;
-    let ativo = true;
+    async function verificar() {
+      if (!ativo || emAndamento) return;
+      if (document.visibilityState !== "visible" || Date.now() - ultimoUso > OCIOSO_MS) return;
+      emAndamento = true;
+      try {
+        const r = await buscarNovidades(ultimoId, obterItemAberto());
+        if (!ativo || !r.ok) return;
+        const { atividades, presentes } = r.data;
+        const primeira = ultimoId === null;
+        for (const a of atividades) {
+          window.dispatchEvent(new CustomEvent(EVENTO_ATIVIDADE, { detail: a }));
+        }
+        if (!primeira && (atividades.length > 0 || r.data.versao !== versao)) atualizarTela();
+        ultimoId = r.data.ultimoId;
+        versao = r.data.versao;
+        anunciarPresentes(presentes);
+      } finally {
+        emAndamento = false;
+      }
+    }
 
-    // O canal precisa do token do usuário (senão entra como anônimo e o RLS filtra tudo).
-    void supabase.auth.getSession().then(({ data }) => {
-      if (!ativo) return;
-      void supabase.realtime.setAuth(data.session?.access_token ?? null);
-      canal = supabase
-        .channel("planejamento")
-        .on("postgres_changes", { event: "INSERT", schema: "public", table: "atividades" }, (p) => {
-          window.dispatchEvent(new CustomEvent(EVENTO_ATIVIDADE, { detail: p.new }));
-          atualizar();
-        })
-        // Reordenações não entram no histórico: escuta direto.
-        .on("postgres_changes", { event: "UPDATE", schema: "public", table: "frentes" }, atualizar)
-        .on("postgres_changes", { event: "UPDATE", schema: "public", table: "itens" }, atualizar)
-        .subscribe();
-    });
+    function agendar() {
+      clearTimeout(timer);
+      timer = setTimeout(async () => {
+        await verificar();
+        if (ativo) agendar();
+      }, INTERVALO_MS);
+    }
+
+    // Voltou para a aba ou voltou a usar depois de ocioso: verifica na hora.
+    function aoUsar() {
+      const estavaOcioso = Date.now() - ultimoUso > OCIOSO_MS;
+      ultimoUso = Date.now();
+      if (estavaOcioso) void verificar();
+    }
+    function aoMudarVisibilidade() {
+      if (document.visibilityState === "visible") {
+        ultimoUso = Date.now();
+        void verificar();
+      }
+    }
+
+    const eventosDeUso = ["pointerdown", "keydown", "scroll", "touchstart"] as const;
+    eventosDeUso.forEach((e) => window.addEventListener(e, aoUsar, { passive: true }));
+    document.addEventListener("visibilitychange", aoMudarVisibilidade);
+    void verificar();
+    agendar();
 
     return () => {
       ativo = false;
+      clearTimeout(timer);
       clearTimeout(espera);
-      if (canal) void supabase.removeChannel(canal);
+      eventosDeUso.forEach((e) => window.removeEventListener(e, aoUsar));
+      document.removeEventListener("visibilitychange", aoMudarVisibilidade);
     };
   }, []);
 

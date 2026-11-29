@@ -8,7 +8,7 @@
  * Datas são dias locais ("aaaa-mm-dd"); "hoje" é o dia em São Paulo.
  */
 import { addDays, addMonths, differenceInCalendarDays, getDaysInMonth } from "date-fns";
-import type { Database } from "@/lib/supabase/database.types";
+import type { Database } from "@/lib/db/database.types";
 import { hoje, paraData } from "@/lib/datas";
 
 export type Recorrencia = Database["public"]["Enums"]["recorrencia"];

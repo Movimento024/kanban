@@ -1,6 +1,7 @@
 import "server-only";
-import { criarClienteServidor } from "@/lib/supabase/server";
-import type { Database } from "@/lib/supabase/database.types";
+import { connection } from "next/server";
+import { consultar, umaLinha } from "@/lib/db";
+import type { Database } from "@/lib/db/database.types";
 import { listarItensAtivos, type ItemResumo, type PessoaResumo } from "@/server/consultas/itens";
 
 type T = Database["public"]["Tables"];
@@ -23,43 +24,39 @@ export type Panorama = {
 export const LIMITE_SOBRECARGA_PADRAO = 5;
 
 export async function obterPanorama(): Promise<Panorama> {
-  const supabase = await criarClienteServidor();
+  await connection();
   const [itens, tarefas, decisoes, pessoas, limite] = await Promise.all([
     listarItensAtivos(),
-    supabase
-      .from("tarefas")
-      .select("id, titulo, concluida, prazo, responsavel_id, item_id, parent_id")
-      .is("archived_at", null)
-      .order("prazo", { nullsFirst: false })
-      .order("ordem"),
-    supabase
-      .from("decisoes")
-      .select("id, pergunta, prazo, item_id")
-      .eq("status", "aberta")
-      .is("archived_at", null)
-      .order("prazo", { nullsFirst: false })
-      .order("created_at"),
-    supabase
-      .from("perfis")
-      .select("id, nome, iniciais, regiao, ativo")
-      .eq("ativo", true)
-      .order("nome"),
-    supabase.from("configuracoes").select("valor").eq("chave", "limite_sobrecarga").maybeSingle(),
+    consultar<TarefaResumo>(
+      `select id, titulo, concluida, prazo, responsavel_id, item_id, parent_id
+         from tarefas where archived_at is null
+        order by prazo nulls last, ordem`,
+    ),
+    consultar<DecisaoResumo>(
+      `select id, pergunta, prazo, item_id
+         from decisoes where status = 'aberta' and archived_at is null
+        order by prazo nulls last, created_at`,
+    ),
+    consultar<PessoaResumo>(
+      "select id, nome, iniciais, regiao, ativo from perfis where ativo order by nome",
+    ),
+    umaLinha<{ valor: unknown }>(
+      "select valor from configuracoes where chave = 'limite_sobrecarga'",
+    ),
   ]);
-  for (const r of [tarefas, decisoes, pessoas]) if (r.error) throw new Error(r.error.message);
 
   // Só o que pertence a itens ativos (de frentes ativas); subtarefa de tarefa arquivada sai junto.
   const ativos = new Set(itens.map((i) => i.id));
-  const tarefasAtivas = new Set((tarefas.data ?? []).map((t) => t.id));
-  const valor = Number(limite.data?.valor);
+  const tarefasAtivas = new Set(tarefas.map((t) => t.id));
+  const valor = Number(limite?.valor);
 
   return {
     itens,
-    tarefas: (tarefas.data ?? []).filter(
+    tarefas: tarefas.filter(
       (t) => ativos.has(t.item_id) && (!t.parent_id || tarefasAtivas.has(t.parent_id)),
     ),
-    decisoesAbertas: (decisoes.data ?? []).filter((d) => ativos.has(d.item_id)),
-    pessoas: pessoas.data ?? [],
+    decisoesAbertas: decisoes.filter((d) => ativos.has(d.item_id)),
+    pessoas,
     limiteSobrecarga: Number.isInteger(valor) && valor > 0 ? valor : LIMITE_SOBRECARGA_PADRAO,
   };
 }

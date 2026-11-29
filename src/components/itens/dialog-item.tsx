@@ -41,7 +41,7 @@ import {
 } from "@/lib/constantes";
 import { AcoesAdminItem } from "@/components/itens/acoes-admin-item";
 import { criarItem, editarItem } from "@/server/actions/itens";
-import type { Database } from "@/lib/supabase/database.types";
+import type { Database } from "@/lib/db/database.types";
 import type { Frente } from "@/server/consultas/frentes";
 
 /** Campos do item que o formulário edita (ItemResumo e ItemCompleto servem). */

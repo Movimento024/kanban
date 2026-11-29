@@ -447,6 +447,7 @@ export type Database = {
       perfis: {
         Row: {
           ativo: boolean;
+          auth_user_id: string | null;
           created_at: string;
           email: string;
           id: string;

@@ -1,6 +1,6 @@
 /** Filtros da aba Atividade (vêm da URL). */
 import { z } from "zod";
-import type { Database } from "@/lib/supabase/database.types";
+import type { Database } from "@/lib/db/database.types";
 
 type Acao = Database["public"]["Enums"]["acao_atividade"];
 

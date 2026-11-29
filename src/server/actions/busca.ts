@@ -1,6 +1,6 @@
 "use server";
 
-import { criarClienteServidor } from "@/lib/supabase/server";
+import { consultar } from "@/lib/db";
 import { formatarDataItem } from "@/lib/datas";
 import { listarItensAtivos } from "@/server/consultas/itens";
 import { listarFrentes } from "@/server/consultas/frentes";
@@ -17,11 +17,12 @@ export type IndiceBusca = {
 export async function carregarIndiceBusca(): Promise<Resultado<IndiceBusca>> {
   if (!(await obterPerfilAtual())) return falha("Sua sessão expirou. Entre de novo.");
   try {
-    const supabase = await criarClienteServidor();
     const [itens, frentes, pessoas] = await Promise.all([
       listarItensAtivos(),
       listarFrentes(),
-      supabase.from("perfis").select("id, nome").eq("ativo", true).order("nome"),
+      consultar<{ id: string; nome: string }>(
+        "select id, nome from perfis where ativo order by nome",
+      ),
     ]);
     const nomeFrente = new Map(frentes.map((f) => [f.id, f.nome]));
     return sucesso({
@@ -32,7 +33,7 @@ export async function carregarIndiceBusca(): Promise<Resultado<IndiceBusca>> {
         frente: nomeFrente.get(i.frente_id) ?? "",
       })),
       frentes: frentes.map((f) => ({ id: f.id, nome: f.nome })),
-      pessoas: pessoas.data ?? [],
+      pessoas,
     });
   } catch {
     return falha("Não foi possível carregar a busca. Tente de novo.");

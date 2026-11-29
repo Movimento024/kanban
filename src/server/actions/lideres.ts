@@ -2,7 +2,8 @@
 
 import { revalidatePath } from "next/cache";
 import { z } from "zod";
-import { criarClienteServidor } from "@/lib/supabase/server";
+import { comUsuario, executar } from "@/lib/db";
+import { gravarAtribuicoes } from "@/server/atribuicoes";
 import { traduzirErro } from "@/lib/erros";
 import { falha, sucesso, type Resultado } from "@/server/resultado";
 import { obterPerfilAtual } from "@/server/sessao";
@@ -19,35 +20,22 @@ const atribuicaoSchema = z
     message: "Só uma pessoa pode ser a responsável pelo item.",
   });
 
-/**
- * Atribuição rápida (aba Por líder): coloca uma ou mais pessoas num item.
- * Quem já está no item só muda de papel. Se alguém vira responsável, o
- * responsável anterior passa a apoio (ninguém sai do item).
- */
+/** Atribuição rápida (aba Por líder): coloca uma ou mais pessoas num item. */
 export async function atribuirPessoas(
   itemId: string,
   pessoaIds: string[],
   papel: "responsavel" | "apoio",
 ): Promise<Resultado> {
-  if (!(await obterPerfilAtual())) return falha(SESSAO_EXPIRADA);
+  const perfil = await obterPerfilAtual();
+  if (!perfil) return falha(SESSAO_EXPIRADA);
   const v = atribuicaoSchema.safeParse({ itemId, pessoaIds, papel });
   if (!v.success) return falha(v.error.issues[0]?.message ?? "Dados inválidos.");
 
-  const supabase = await criarClienteServidor();
-  if (papel === "responsavel") {
-    const { error } = await supabase
-      .from("atribuicoes")
-      .update({ papel: "apoio" })
-      .eq("item_id", itemId)
-      .eq("papel", "responsavel")
-      .neq("pessoa_id", v.data.pessoaIds[0]);
-    if (error) return falha(traduzirErro(error));
+  try {
+    await comUsuario(perfil.id, (tx) => gravarAtribuicoes(tx, itemId, v.data.pessoaIds, papel));
+  } catch (erro) {
+    return falha(traduzirErro(erro as { message?: string; code?: string }));
   }
-  const { error } = await supabase.from("atribuicoes").upsert(
-    v.data.pessoaIds.map((pessoa_id) => ({ item_id: itemId, pessoa_id, papel })),
-    { onConflict: "item_id,pessoa_id" },
-  );
-  if (error) return falha(traduzirErro(error));
 
   revalidatePath("/", "layout");
   const n = v.data.pessoaIds.length;
@@ -69,13 +57,18 @@ export async function definirLimiteSobrecarga(limite: number): Promise<Resultado
   const v = z.number().int().min(1, "Mínimo 1.").max(50, "Máximo 50.").safeParse(limite);
   if (!v.success) return falha(v.error.issues[0]?.message ?? "Limite inválido.");
 
-  const supabase = await criarClienteServidor();
-  const { error, count } = await supabase
-    .from("configuracoes")
-    .update({ valor: v.data }, { count: "exact" })
-    .eq("chave", "limite_sobrecarga");
-  if (error) return falha(traduzirErro(error));
-  if (!count) return falha("Não foi possível salvar o limite.");
+  try {
+    const n = await comUsuario(perfil.id, (tx) =>
+      executar(
+        "update configuracoes set valor = to_jsonb($1::int) where chave = 'limite_sobrecarga'",
+        [v.data],
+        tx,
+      ),
+    );
+    if (!n) return falha("Não foi possível salvar o limite.");
+  } catch (erro) {
+    return falha(traduzirErro(erro as { message?: string; code?: string }));
+  }
 
   revalidatePath("/lideres");
   return sucesso(undefined, `Limite atualizado para ${v.data} itens.`);

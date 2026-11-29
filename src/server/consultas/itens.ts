@@ -1,6 +1,7 @@
 import "server-only";
-import { criarClienteServidor } from "@/lib/supabase/server";
-import type { Database } from "@/lib/supabase/database.types";
+import { connection } from "next/server";
+import { consultar } from "@/lib/db";
+import type { Database } from "@/lib/db/database.types";
 
 type Tabelas = Database["public"]["Tables"];
 export type PessoaResumo = Pick<
@@ -38,57 +39,47 @@ export type ItemResumo = Pick<
   decisoesAbertas: number;
 };
 
-const CAMPOS = `
-  id, frente_id, titulo, descricao, status, regiao, local, ordem, data_hora, data_hora_fim,
-  data_precisao, data_inicio, data_fim, data_periodo, data_texto,
-  recorrencia, recorrencia_dia_semana, recorrencia_estreia, recorrencia_texto, canais,
-  atribuicoes ( papel, perfis!atribuicoes_pessoa_id_fkey ( id, nome, iniciais, regiao, ativo ) ),
-  tarefas ( concluida, archived_at ),
-  decisoes ( status, archived_at )
-`;
-
-type Linha = {
-  atribuicoes: { papel: "responsavel" | "apoio"; perfis: PessoaResumo }[];
-  tarefas: { concluida: boolean; archived_at: string | null }[];
-  decisoes: { status: "aberta" | "decidida"; archived_at: string | null }[];
-};
-
-function resumir<L extends Linha>({ atribuicoes, tarefas, decisoes, ...item }: L) {
-  const tarefasAtivas = tarefas.filter((t) => !t.archived_at);
-  return {
-    ...item,
-    responsavel: atribuicoes.find((a) => a.papel === "responsavel")?.perfis ?? null,
-    apoio: atribuicoes.filter((a) => a.papel === "apoio").map((a) => a.perfis),
-    tarefasTotal: tarefasAtivas.length,
-    tarefasConcluidas: tarefasAtivas.filter((t) => t.concluida).length,
-    decisoesAbertas: decisoes.filter((d) => !d.archived_at && d.status === "aberta").length,
-  };
-}
+/** Item + responsável, apoio e contagens (tarefas e decisões ativas). `where` usa o alias `i`. */
+const SELECT_ITENS = (where: string) => `
+  select
+    i.id, i.frente_id, i.titulo, i.descricao, i.status, i.regiao, i.local, i.ordem,
+    i.data_hora, i.data_hora_fim, i.data_precisao, i.data_inicio, i.data_fim, i.data_periodo,
+    i.data_texto, i.recorrencia, i.recorrencia_dia_semana, i.recorrencia_estreia,
+    i.recorrencia_texto, i.canais,
+    (select json_build_object('id', p.id, 'nome', p.nome, 'iniciais', p.iniciais,
+                              'regiao', p.regiao, 'ativo', p.ativo)
+       from atribuicoes a join perfis p on p.id = a.pessoa_id
+      where a.item_id = i.id and a.papel = 'responsavel' limit 1) as responsavel,
+    coalesce((select json_agg(json_build_object('id', p.id, 'nome', p.nome, 'iniciais', p.iniciais,
+                                                'regiao', p.regiao, 'ativo', p.ativo)
+                              order by a.created_at)
+                from atribuicoes a join perfis p on p.id = a.pessoa_id
+               where a.item_id = i.id and a.papel = 'apoio'), '[]'::json) as apoio,
+    (select count(*)::int from tarefas t where t.item_id = i.id and t.archived_at is null)
+      as "tarefasTotal",
+    (select count(*)::int from tarefas t
+      where t.item_id = i.id and t.archived_at is null and t.concluida) as "tarefasConcluidas",
+    (select count(*)::int from decisoes d
+      where d.item_id = i.id and d.archived_at is null and d.status = 'aberta') as "decisoesAbertas"
+  from itens i
+  where ${where}
+  order by i.ordem, i.created_at`;
 
 /** Itens ativos de uma frente, com responsável, apoio e contagens. */
 export async function listarItensDaFrente(frenteId: string): Promise<ItemResumo[]> {
-  const supabase = await criarClienteServidor();
-  const { data, error } = await supabase
-    .from("itens")
-    .select(CAMPOS)
-    .eq("frente_id", frenteId)
-    .is("archived_at", null)
-    .order("ordem")
-    .order("created_at");
-  if (error) throw new Error(error.message);
-  return data.map(resumir);
+  await connection();
+  return consultar<ItemResumo>(SELECT_ITENS("i.frente_id = $1 and i.archived_at is null"), [
+    frenteId,
+  ]);
 }
 
 /** Itens ativos de todas as frentes ativas (Visão geral, Por líder). */
 export async function listarItensAtivos(): Promise<ItemResumo[]> {
-  const supabase = await criarClienteServidor();
-  const { data, error } = await supabase
-    .from("itens")
-    .select(`${CAMPOS}, frente:frentes!inner ( archived_at )`)
-    .is("archived_at", null)
-    .is("frente.archived_at", null)
-    .order("ordem")
-    .order("created_at");
-  if (error) throw new Error(error.message);
-  return data.map(resumir);
+  await connection();
+  return consultar<ItemResumo>(
+    SELECT_ITENS(
+      `i.archived_at is null
+       and exists (select 1 from frentes f where f.id = i.frente_id and f.archived_at is null)`,
+    ),
+  );
 }
